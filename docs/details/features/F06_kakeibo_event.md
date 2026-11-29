@@ -118,6 +118,8 @@ flowchart TD
 | 処理 | `show_on_dashboard` = true のイベントを対象に、`event_id` が一致し、ログインユーザー本人が支払った expenses の `expense_date` がJSTの対象期間に該当するものだけを集計し、SUM(amount)を計算。繰り返しイベントの発生日では集計しない |
 | 出力 | イベント名：選択期間の合計金額（表示対象イベントのみ） |
 
+家計簿向けの `GET /api/events/summaries?period=year` または `period=month` は、公開対象のイベントをまとめて `[{ eventId, total }]` で返します。JSTの期間内に本人が支払った金額の合計で、支出なしは0、対象イベントなしは空配列です。
+
 ### トップ画面カレンダーへの表示
 
 | 項目 | 内容 |

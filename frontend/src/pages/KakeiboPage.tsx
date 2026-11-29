@@ -1,11 +1,10 @@
-import { isAxiosError } from 'axios'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { apiClient } from '../api/client'
 import { useAuth } from '../context/useAuth'
 import { getCurrentUserId } from '../api/tokenStorage'
 import type { DashboardSummary } from '../api/dashboardTypes'
-import type { Event, SummaryPeriod } from '../api/eventTypes'
+import type { Event, EventSummary, SummaryPeriod } from '../api/eventTypes'
 import { getApiErrorMessage } from '../api/getApiErrorMessage'
 import type { Account, Expense, FixedCost, Income, IncomeCategory, KakeiboCategory } from '../api/kakeiboTypes'
 import type { ExpenseSplit } from '../api/warikanTypes'
@@ -21,10 +20,9 @@ interface HouseholdMe {
 
 type TypeFilter = 'all' | 'expense' | 'income'
 
-// イベント別支出1件分の集計状態。EventsPage.tsxと同じ考え方で、
-// show_on_dashboard=falseによる404(意図した集計対象外)と、通信断・認証切れ・
-// サーバーエラー等の予期しない失敗を区別する。
-type EventSummaryState = { status: 'ok'; total: number } | { status: 'excluded' } | { status: 'error' }
+type EventSummaryResult =
+  | { period: SummaryPeriod; status: 'ok'; totals: Map<number, number> }
+  | { period: SummaryPeriod; status: 'error' }
 
 // "YYYY-MM-DD"形式の日付文字列が指定した年月(ブラウザローカル時刻基準)に含まれるかどうか。
 // week.tsと同様、このアプリのフロント側では既存踏襲でJST厳密変換は行わない。
@@ -79,7 +77,8 @@ export function KakeiboPage() {
   }, [])
   const [dashboardSummary, setDashboardSummary] = useState<DashboardSummary | null>(null)
   const [eventPeriod, setEventPeriod] = useState<SummaryPeriod>('year')
-  const [eventSummaries, setEventSummaries] = useState<Record<number, EventSummaryState>>({})
+  const [eventSummary, setEventSummary] = useState<EventSummaryResult | null>(null)
+  const [eventSummaryRevision, reloadEventSummary] = useReducer((revision: number) => revision + 1, 0)
 
   const fetchSplits = useCallback(async () => {
     setSplitStatus('loading')
@@ -123,39 +122,6 @@ export function KakeiboPage() {
     setAllExpenses(response.data)
     return response.data
   }, [])
-
-  // イベント別支出の集計取得。EventsPage.tsxと同じ「対象期間を素早く切り替えたときに
-  // 古いレスポンスで新しい画面を上書きしない」ためのrequestIdガード付き。
-  const eventSummaryRequestIdRef = useRef(0)
-  const fetchEventSummaries = useCallback(
-    async (targetEvents: Event[], targetPeriod: SummaryPeriod) => {
-      const requestId = ++eventSummaryRequestIdRef.current
-      const dashboardEvents = targetEvents.filter((event) => event.showOnDashboard)
-      let hadUnexpectedError = false
-      const entries = await Promise.all(
-        dashboardEvents.map(async (event) => {
-          try {
-            const response = await apiClient.get<{ total: number }>(`/events/${event.id}/summary`, {
-              params: { period: targetPeriod },
-            })
-            return [event.id, { status: 'ok', total: response.data.total } as EventSummaryState] as const
-          } catch (err) {
-            if (isAxiosError(err) && err.response?.status === 404) {
-              return [event.id, { status: 'excluded' } as EventSummaryState] as const
-            }
-            hadUnexpectedError = true
-            return [event.id, { status: 'error' } as EventSummaryState] as const
-          }
-        }),
-      )
-      if (eventSummaryRequestIdRef.current !== requestId) return
-      setEventSummaries(Object.fromEntries(entries))
-      if (hadUnexpectedError) {
-        showToast('一部のイベントの集計取得に失敗しました。時間をおいて再度お試しください')
-      }
-    },
-    [showToast],
-  )
 
   const fetchDashboardSummary = useCallback(async () => {
     const response = await apiClient.get<DashboardSummary>('/dashboard/summary')
@@ -341,11 +307,23 @@ export function KakeiboPage() {
     }
   }, [fetchAccounts, fetchDashboardSummary, showToast])
 
-  // イベント一覧が取得できた後、または期間セレクトが切り替えられたときに集計を取り直す。
+  // 支出の保存後も、その時点で画面が選択している期間の集計を取得する。
   useEffect(() => {
-    if (events.length === 0) return
-    fetchEventSummaries(events, eventPeriod)
-  }, [events, eventPeriod, fetchEventSummaries])
+    if (!events.some((event) => event.showOnDashboard)) return
+    let cancelled = false
+    apiClient.get<(EventSummary & { eventId: number })[]>('/events/summaries', { params: { period: eventPeriod } })
+      .then(({ data }) => {
+        if (cancelled) return
+        const totals = new Map(data.map(({ eventId, total }) => [eventId, total]))
+        setEventSummary({ period: eventPeriod, status: 'ok', totals })
+      })
+      .catch(() => {
+        if (cancelled) return
+        setEventSummary({ period: eventPeriod, status: 'error' })
+        showToast('イベントの集計取得に失敗しました。時間をおいて再度お試しください')
+      })
+    return () => { cancelled = true }
+  }, [events, eventPeriod, eventSummaryRevision, showToast])
 
   const handleTypeFilterChange = async (nextTypeFilter: TypeFilter) => {
     setTypeFilter(nextTypeFilter)
@@ -405,7 +383,7 @@ export function KakeiboPage() {
       // 更新する(失敗しても支出登録自体は成功扱いとし、ここでは投げ直さない)。
       fetchSplits().catch(() => undefined)
       fetchDashboardSummary().catch(() => undefined)
-      fetchEventSummaries(events, eventPeriod).catch(() => undefined)
+      reloadEventSummary()
       setModalOpen(false)
       focusAddButton()
       showToast('支出を登録しました')
@@ -426,6 +404,7 @@ export function KakeiboPage() {
 
   // 更新成功後の再取得失敗をPUT/DELETEの失敗と区別し、保存を再送させない。
   const refreshTransactionData = async () => {
+    reloadEventSummary()
     const results = await Promise.allSettled([
       fetchExpenses(categoryFilter),
       ...(categoryFilter === '' ? [] : [fetchAllExpenses()]),
@@ -434,7 +413,6 @@ export function KakeiboPage() {
       fetchAccounts(),
       fetchSplits(),
       fetchDashboardSummary(),
-      fetchEventSummaries(events, eventPeriod),
     ])
     return results.every((result) => result.status === 'fulfilled')
   }
@@ -494,7 +472,13 @@ export function KakeiboPage() {
     .reduce((sum, income) => sum + income.amount, 0)
   const monthlyBalance = monthlyIncomeTotal - monthlyExpenseTotal
   const yen = (value: number) => value.toLocaleString('ja-JP') + '円'
-  const dashboardEvents = events.filter((event) => event.showOnDashboard)
+  const currentEventSummary = eventSummary?.period === eventPeriod ? eventSummary : null
+  const eventTotals = currentEventSummary?.status === 'ok' ? currentEventSummary.totals : null
+  const eventSummaryMessage = currentEventSummary?.status === 'error' ? '取得失敗' : '集計中...'
+  const dashboardEvents = events
+    .filter((event) => event.showOnDashboard)
+    .map((event) => ({ event, total: eventTotals?.get(event.id) }))
+    .filter(({ total }) => eventTotals === null || total !== undefined)
   const editingSplits = editing?.kind === 'expense'
     ? splits.filter((split) => split.expenseId === editing.data.id && split.role === 'payer')
     : []
@@ -547,14 +531,11 @@ export function KakeiboPage() {
           <p>ダッシュボード表示対象のイベントはありません</p>
         ) : (
           <ul>
-            {dashboardEvents.map((event) => {
-              const summary = eventSummaries[event.id]
-              return (
-                <li key={event.id}>
-                  {event.name}：{summary?.status === 'ok' ? `${summary.total}円` : summary?.status === 'error' ? '取得失敗' : '集計中...'}
-                </li>
-              )
-            })}
+            {dashboardEvents.map(({ event, total }) => (
+              <li key={event.id}>
+                {event.name}：{total === undefined ? eventSummaryMessage : `${total}円`}
+              </li>
+            ))}
           </ul>
         )}
       </div>
