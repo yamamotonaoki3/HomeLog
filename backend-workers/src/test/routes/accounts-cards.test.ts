@@ -51,6 +51,48 @@ async function createAccount(headers: Record<string, string>, balance = 10000): 
   return res.json()
 }
 
+async function seedCard(accountId: number, name: string, cardType = 'credit', balance = 0): Promise<number> {
+  const card = await env.DB.prepare('INSERT INTO cards (account_id, name, card_type, balance) VALUES (?, ?, ?, ?) RETURNING id')
+    .bind(accountId, name, cardType, balance)
+    .first<{ id: number }>()
+  if (!card) throw new Error('test setup error')
+  return card.id
+}
+
+async function requestWithQueryCount(path: string, init: RequestInit) {
+  let queries = 0
+  const DB = new Proxy(env.DB, {
+    get(target, key) {
+      if (key === 'prepare') return (sql: string) => {
+        queries++
+        return target.prepare(sql)
+      }
+      const value = Reflect.get(target, key)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  const response = await app.request(path, init, { ...env, DB })
+  return { response, queries }
+}
+
+function beforeBatch(action: () => Promise<void>) {
+  let fired = false
+  const DB = new Proxy(env.DB, {
+    get(target, key) {
+      if (key === 'batch') return async (statements: D1PreparedStatement[]) => {
+        if (!fired) {
+          fired = true
+          await action()
+        }
+        return target.batch(statements)
+      }
+      const value = Reflect.get(target, key)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  return { bindings: { ...env, DB }, wasTriggered: () => fired }
+}
+
 beforeEach(async () => {
   await resetDb()
 })
@@ -69,6 +111,47 @@ describe('口座管理', () => {
     expect(body).toHaveLength(1)
     expect(body[0].balance).toBe(10000)
     expect(body[0].cards).toEqual([])
+  })
+
+  it('口座とカードのID順と公開範囲を保ったまま複数口座を4照会以内で返す', async () => {
+    const owner = await createUserWithHousehold('testuser_account_list@example.com')
+    const family = await createUserWithHousehold('testuser_account_family@example.com')
+    const { headers } = owner
+    const first = await createAccount(headers)
+    const empty = await createAccount(headers, 20000)
+    const last = await createAccount(headers, 30000)
+    const deleted = await createAccount(headers)
+    const otherHousehold = await createAccount(headers)
+    const familyAccount = await createAccount(family.headers)
+    const firstCard = await seedCard(first.id, '[E2E_TEST] Z', 'charge', 1500)
+    const lastCard = await seedCard(last.id, '[E2E_TEST] B')
+    const secondCard = await seedCard(first.id, '[E2E_TEST] A')
+    await seedCard(deleted.id, '[E2E_TEST] deleted')
+    await seedCard(otherHousehold.id, '[E2E_TEST] other household')
+    await seedCard(familyAccount.id, '[E2E_TEST] family')
+    await env.DB.batch([
+      env.DB.prepare('UPDATE accounts SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?').bind(deleted.id),
+      env.DB.prepare('UPDATE accounts SET household_id = (SELECT household_id FROM household_members WHERE user_id = ?) WHERE id = ?')
+        .bind(family.userId, otherHousehold.id),
+      env.DB.prepare('UPDATE accounts SET household_id = (SELECT household_id FROM household_members WHERE user_id = ?) WHERE id = ?')
+        .bind(owner.userId, familyAccount.id),
+    ])
+
+    const { response, queries } = await requestWithQueryCount('/api/accounts', { headers })
+
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual([
+      { id: first.id, name: 'メイン口座', type: 'bank', balance: 10000, cards: [
+        { id: firstCard, name: '[E2E_TEST] Z', accountId: first.id, cardType: 'charge', balance: 1500 },
+        { id: secondCard, name: '[E2E_TEST] A', accountId: first.id, cardType: 'credit', balance: 0 },
+      ] },
+      { id: empty.id, name: 'メイン口座', type: 'bank', balance: 20000, cards: [] },
+      { id: last.id, name: 'メイン口座', type: 'bank', balance: 30000, cards: [
+        { id: lastCard, name: '[E2E_TEST] B', accountId: last.id, cardType: 'credit', balance: 0 },
+      ] },
+    ])
+    // 認証・世帯・口座・カードを含める。
+    expect(queries).toBeLessThanOrEqual(4)
   })
 
   it('編集できる', async () => {
@@ -117,6 +200,38 @@ describe('口座管理', () => {
     const res = await app.request(`/api/accounts/${account.id}`, { method: 'DELETE', headers }, env)
 
     expect(res.status).toBe(204)
+  })
+
+  it('未使用のカードが複数ある口座を5照会以内で物理削除する', async () => {
+    const { headers } = await createUserWithHousehold('testuser_account_delete@example.com')
+    const account = await createAccount(headers)
+    for (const name of ['A', 'B', 'C', 'D']) {
+      await seedCard(account.id, '[E2E_TEST] ' + name)
+    }
+
+    const { response, queries } = await requestWithQueryCount(`/api/accounts/${account.id}`, { method: 'DELETE', headers })
+
+    expect(response.status).toBe(204)
+    expect(await env.DB.prepare('SELECT id FROM accounts WHERE id = ?').bind(account.id).first()).toBeNull()
+    expect(await env.DB.prepare('SELECT id FROM cards WHERE account_id = ?').bind(account.id).first()).toBeNull()
+    // 認証・世帯・削除条件の確認に加え、batch内の更新と削除も含める。
+    expect(queries).toBeLessThanOrEqual(5)
+  })
+
+  it('削除バッチ直前にカード残高が変わると400を返して口座を保持する', async () => {
+    const { headers } = await createUserWithHousehold('testuser_account_delete_race@example.com')
+    const account = await createAccount(headers)
+    const cardId = await seedCard(account.id, '[E2E_TEST] charge', 'charge')
+    const race = beforeBatch(async () => {
+      await env.DB.prepare('UPDATE cards SET balance = -100 WHERE id = ?').bind(cardId).run()
+    })
+
+    const response = await app.request(`/api/accounts/${account.id}`, { method: 'DELETE', headers }, race.bindings)
+
+    expect(race.wasTriggered()).toBe(true)
+    expect(response.status).toBe(400)
+    expect(await response.json()).toMatchObject({ code: 'VALIDATION_ERROR', message: '使用中の口座は削除できません' })
+    expect(await env.DB.prepare('SELECT deleted_at FROM accounts WHERE id = ?').bind(account.id).first()).toEqual({ deleted_at: null })
   })
 
   it('固定費の引き落とし元(口座)に指定されている口座は削除できず400を返す', async () => {
@@ -325,25 +440,6 @@ describe('カード管理', () => {
 })
 
 describe('GET /api/accounts/:id/transactions', () => {
-  // 実際の履歴バッチ直前に別の実API更新を確定させ、古い残高の混在を再現する。
-  function beforeHistoryBatch(action: () => Promise<void>) {
-    let fired = false
-    const DB = new Proxy(env.DB, {
-      get(target, key) {
-        if (key === 'batch') return async (statements: D1PreparedStatement[]) => {
-          if (!fired) {
-            fired = true
-            await action()
-          }
-          return target.batch(statements)
-        }
-        const value = Reflect.get(target, key)
-        return typeof value === 'function' ? value.bind(target) : value
-      },
-    })
-    return { bindings: { ...env, DB }, wasTriggered: () => fired }
-  }
-
   it.each(['income', 'expense', 'charge'] as const)('履歴取得直前の%sも残高と同じ時点から返す (#393)', async (kind) => {
     const { headers } = await createUserWithHousehold(`testuser_history_${kind}@example.com`)
     const account = await createAccount(headers, 10000)
@@ -358,7 +454,7 @@ describe('GET /api/accounts/:id/transactions', () => {
     // 同一秒の異種取引の既存の順序制約とは分離して、取得時点だけを検証する。
     await env.DB.prepare("UPDATE expenses SET created_at = '2026-01-01 00:00:00' WHERE id = ?").bind(earlier.id).run()
     const card = kind === 'charge' ? await post('cards', { accountId: account.id, name: '[E2E_TEST] charge', cardType: 'charge' }) : null
-    const race = beforeHistoryBatch(async () => {
+    const race = beforeBatch(async () => {
       if (kind === 'income') {
         await post('incomes', { incomeDate: '2099-01-01', amount: 100, content: '[E2E_TEST] concurrent', categoryId: incomeCategories[0].id, accountId: account.id })
       } else if (kind === 'expense') {
@@ -381,7 +477,7 @@ describe('GET /api/accounts/:id/transactions', () => {
   it('履歴バッチ直前に削除された口座は古い残高を返さず404にする (#393)', async () => {
     const { headers } = await createUserWithHousehold('testuser_history_deleted@example.com')
     const account = await createAccount(headers)
-    const race = beforeHistoryBatch(async () => {
+    const race = beforeBatch(async () => {
       expect((await app.request(`/api/accounts/${account.id}`, { method: 'DELETE', headers }, env)).status).toBe(204)
     })
     const response = await app.request(`/api/accounts/${account.id}/transactions`, { headers }, race.bindings)
