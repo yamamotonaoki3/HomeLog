@@ -52,6 +52,43 @@ beforeEach(async () => {
   headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${await signAccessToken(1, env.JWT_SECRET, 900)}` }
 })
 
+it.each([1, 10, 30, 120])('F-08 #605: %i items use one purchase preflight query', async size => {
+  const ids = Array.from({ length: size }, (_, index) => index + 1)
+  const extraIds = JSON.stringify(ids.slice(3))
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO inventory_items (id,household_id,name,category_id,quantity_tenths,threshold_tenths) SELECT value,1,'[E2E_TEST] item '||value,1,0,0 FROM json_each(?)").bind(extraIds),
+    env.DB.prepare('INSERT INTO shopping_list_items (id,household_id,inventory_item_id,is_manual) SELECT value,1,value,1 FROM json_each(?)').bind(extraIds),
+  ])
+
+  let preflightReads = 0
+  const bindings = proxyDb((sql, run) => {
+    if (/\b(?:FROM|JOIN)\s+shopping_list_items\b/i.test(sql) && /\bJOIN\s+inventory_items\b/i.test(sql)) preflightReads++
+    return run()
+  })
+  const purchasedIds = ids.reverse()
+  const payload = body(purchasedIds.map(id => line(id)))
+  const response = await purchase(payload, bindings)
+  expect(response.status).toBe(200)
+  const history = await response.json<{ updatedInventoryItems: { id: number }[] }>()
+  expect(history.updatedInventoryItems.map(item => item.id)).toEqual(purchasedIds)
+  expect(preflightReads).toBe(1)
+
+  const replay = await purchase(payload, bindings)
+  expect(await replay.json()).toEqual(history)
+  expect(preflightReads).toBe(1)
+})
+
+it('F-08 #605: preflight returns the first failing line in request order without updating stock', async () => {
+  const before = await snapshot()
+  const missing = line(999)
+  const stale = line(1, 0, 1)
+  const firstMissing = await purchase(body([line(2), missing, stale]))
+  const firstStale = await purchase(body([line(2), stale, missing], 2))
+  expect(firstMissing.status).toBe(404)
+  expect(firstStale.status).toBe(409)
+  expect((await snapshot())).toEqual(before)
+})
+
 it('SQL: partial, complete and excess purchases return ordered committed snapshots; zeros are unchanged', async () => {
   await env.DB.prepare('UPDATE shopping_list_items SET planned_quantity_tenths=30 WHERE id=1').run()
   const untouched = await env.DB.prepare('SELECT * FROM shopping_list_items WHERE id=2').first()
