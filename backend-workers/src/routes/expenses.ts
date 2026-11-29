@@ -2,12 +2,13 @@ import { and, desc, eq, isNull, or } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
-import { accounts, cards, events, expenses, externalPersons, householdMembers, kakeiboCategories } from '../db/schema'
+import { accounts, cards, events, expenses, kakeiboCategories } from '../db/schema'
 import { isValidCalendarDate } from '../lib/date'
 import { errorResponse } from '../lib/errors'
 import { parseOptionalIntQueryParam } from '../lib/query-params'
 import { resolveHouseholdId } from '../lib/household-context'
 import { resolveSplits, type SplitInputRow } from '../lib/split-calc'
+import { resolveNewExternalSplitTargets, validateExistingSplitTargets, type PreparedSplit } from '../lib/split-targets'
 import { requireAuth } from '../middleware/auth'
 import type { AppEnv } from '../index'
 import { balanceStatements, conflict, deleteLedger, ledgerArgs, ledgerWhere, loadMutableLedger } from '../lib/ledger-mutations'
@@ -73,16 +74,6 @@ function toResponse(expense: typeof expenses.$inferSelect) {
   }
 }
 
-interface PreparedSplit {
-  debtorUserId: number | null
-  debtorExternalId: number | null
-  // 事前に external_persons へINSERTしてIDに解決する(バッチ前)。
-  newExternalName: string | null
-  splitInputType: 'ratio' | 'amount'
-  splitRatio: number
-  amountDue: number
-}
-
 type SplitRowInput = z.infer<typeof splitRowSchema>
 
 /**
@@ -146,30 +137,8 @@ async function prepareSplits(
     })
   }
 
-  // 世帯メンバーであることの確認(debtorUserId)。
-  const memberIds = prepared.filter((row) => row.debtorUserId != null).map((row) => row.debtorUserId!)
-  for (const memberId of memberIds) {
-    const membership = await db
-      .select({ userId: householdMembers.userId })
-      .from(householdMembers)
-      .where(and(eq(householdMembers.householdId, householdId), eq(householdMembers.userId, memberId)))
-      .get()
-    if (!membership) {
-      return { ok: false, message: INVALID_SPLIT_TARGET_MESSAGE }
-    }
-  }
-
-  // 世帯外の相手(既存)が自世帯のものであることの確認。
-  const externalIds = prepared.filter((row) => row.debtorExternalId != null).map((row) => row.debtorExternalId!)
-  for (const externalId of externalIds) {
-    const person = await db
-      .select({ id: externalPersons.id })
-      .from(externalPersons)
-      .where(and(eq(externalPersons.id, externalId), eq(externalPersons.householdId, householdId)))
-      .get()
-    if (!person) {
-      return { ok: false, message: INVALID_SPLIT_TARGET_MESSAGE }
-    }
+  if (!(await validateExistingSplitTargets(db, householdId, prepared))) {
+    return { ok: false, message: INVALID_SPLIT_TARGET_MESSAGE }
   }
 
   const calcRows: SplitInputRow[] = prepared.map((row) => ({ key: row.key, ratio: row.ratio, amountDue: row.amountDue }))
@@ -360,24 +329,7 @@ async function saveExpense(c: Context<AppEnv>, updating = false) {
 
   // 新規の世帯外の相手を先に作成しIDへ解決する。ここで失敗しても残るのは名前マスタの行のみで
   // 参照整合性・残高・支出には一切影響しないため、支出本体のバッチとは分けてよい(P1対応)。
-  const externalIdByName = new Map<string, number>()
-  const newExternalNames = [...new Set(preparedSplits.rows.map((row) => row.newExternalName).filter((n): n is string => !!n))]
-  if (newExternalNames.length > 0) {
-    const created = await c.env.DB.batch(
-      newExternalNames.map((name) =>
-        c.env.DB.prepare('INSERT INTO external_persons (household_id, name) VALUES (?, ?) RETURNING id').bind(householdId, name),
-      ),
-    )
-    created.forEach((result, index) => {
-      const inserted = result.results[0] as { id: number }
-      externalIdByName.set(newExternalNames[index], inserted.id)
-    })
-  }
-
-  const resolvedSplitRows = preparedSplits.rows.map((row) => ({
-    ...row,
-    debtorExternalId: row.newExternalName ? externalIdByName.get(row.newExternalName)! : row.debtorExternalId,
-  }))
+  const resolvedSplitRows = await resolveNewExternalSplitTargets(c.env.DB, householdId, preparedSplits.rows)
 
   // 「支出INSERT」+「割り勘内訳INSERT」+「(口座/カード指定時)残高の相対減算UPDATE」を1つのD1バッチ
   // (トランザクション)にまとめて原子的に確定する。バッチは順次実行され後続文は先行文の書き込みを

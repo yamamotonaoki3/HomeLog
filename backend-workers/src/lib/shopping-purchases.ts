@@ -87,11 +87,25 @@ export async function processShoppingPurchase(db: D1Database, scope: Scope, raw:
   if (existing) return savedResult(existing,request,requestJson)
   const valid = request.items.length > 0 && new Set(request.items.map(l=>l.id)).size === request.items.length && request.items.every(l=>idSchema.safeParse(l.id).success && revisionSchema.safeParse(l.expectedPurchaseRevision).success && quantitySchema.safeParse(l.purchasedQuantity).success)
   if (!valid) return reject(db,scope,request,requestJson,400,'入力内容を確認してください')
+  // Bind the IDs as one JSON array so the preflight uses a single query and a fixed number of parameters.
+  const requestedIds = JSON.stringify(request.items.map(line => line.id))
+  const { results: rows } = await db.prepare(`
+    SELECT s.id, s.inventory_item_id, s.purchase_revision, i.quantity_tenths
+    FROM shopping_list_items s
+    JOIN inventory_items i ON i.id = s.inventory_item_id AND i.household_id = s.household_id
+    WHERE s.household_id = ? AND s.id IN (SELECT value FROM json_each(?))
+  `).bind(scope.householdId, requestedIds).all<{
+    id: number
+    inventory_item_id: number
+    purchase_revision: number
+    quantity_tenths: number
+  }>()
+  const rowsById = new Map(rows.map(row => [row.id, row]))
+
+  // Keep error precedence tied to the request order, independent of the order returned by D1.
   const lines: { entryId:number; itemId:number; revision:number; delta:number }[] = []
   for (const line of request.items) {
-    const row = await db.prepare(`SELECT s.inventory_item_id,s.purchase_revision,i.quantity_tenths FROM shopping_list_items s
-      JOIN inventory_items i ON i.id=s.inventory_item_id AND i.household_id=s.household_id WHERE s.id=? AND s.household_id=?`)
-      .bind(line.id,scope.householdId).first<{inventory_item_id:number;purchase_revision:number;quantity_tenths:number}>()
+    const row = rowsById.get(line.id)
     if (!row) return reject(db,scope,request,requestJson,404,'買い物リスト品目が見つかりません')
     if (row.purchase_revision !== line.expectedPurchaseRevision) return reject(db,scope,request,requestJson,409,conflictMessage)
     const delta=toTenths(line.purchasedQuantity)

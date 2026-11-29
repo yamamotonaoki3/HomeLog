@@ -2,7 +2,7 @@ import { and, eq, isNull } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
-import { accounts, cards, fixedCosts } from '../db/schema'
+import { accounts, cards } from '../db/schema'
 import { utcTimestampToJstDate } from '../lib/date'
 import { errorResponse } from '../lib/errors'
 import { resolveHouseholdId } from '../lib/household-context'
@@ -47,32 +47,40 @@ accountsRoute.get('/', async (c) => {
     return c.json(errorResponse('RESOURCE_NOT_FOUND', HOUSEHOLD_NOT_FOUND_MESSAGE), 404)
   }
 
-  const ownedAccounts = await db
-    .select()
+  const rows = await db
+    .select({
+      account: {
+        id: accounts.id,
+        name: accounts.name,
+        type: accounts.type,
+        balance: accounts.balance,
+      },
+      card: {
+        id: cards.id,
+        name: cards.name,
+        accountId: cards.accountId,
+        cardType: cards.cardType,
+        balance: cards.balance,
+      },
+    })
     .from(accounts)
+    .leftJoin(cards, eq(cards.accountId, accounts.id))
     .where(and(eq(accounts.householdId, householdId), eq(accounts.ownerUserId, userId), isNull(accounts.deletedAt)))
-    .orderBy(accounts.id)
+    .orderBy(accounts.id, cards.id)
     .all()
 
-  const result = []
-  for (const account of ownedAccounts) {
-    const accountCards = await db.select().from(cards).where(eq(cards.accountId, account.id)).orderBy(cards.id).all()
-    result.push({
-      id: account.id,
-      name: account.name,
-      type: account.type,
-      balance: account.balance,
-      cards: accountCards.map((card) => ({
-        id: card.id,
-        name: card.name,
-        accountId: card.accountId,
-        cardType: card.cardType,
-        balance: card.balance,
-      })),
-    })
+  type AccountCardRow = (typeof rows)[number]
+  const result = new Map<number, AccountCardRow['account'] & { cards: NonNullable<AccountCardRow['card']>[] }>()
+  for (const { account, card } of rows) {
+    let entry = result.get(account.id)
+    if (!entry) {
+      entry = { ...account, cards: [] }
+      result.set(account.id, entry)
+    }
+    if (card) entry.cards.push(card)
   }
 
-  return c.json(result)
+  return c.json([...result.values()])
 })
 
 // 口座の取引履歴(S-15、F11_kakeibo_account.md §4)。
@@ -270,42 +278,24 @@ accountsRoute.delete('/:id', async (c) => {
     return c.json(errorResponse('RESOURCE_NOT_FOUND', HOUSEHOLD_NOT_FOUND_MESSAGE), 404)
   }
 
-  const account = await db
-    .select()
-    .from(accounts)
-    .where(and(eq(accounts.id, accountId), eq(accounts.householdId, householdId), eq(accounts.ownerUserId, userId), isNull(accounts.deletedAt)))
-    .get()
-  if (!account) {
-    return c.json(errorResponse('RESOURCE_NOT_FOUND', NOT_FOUND_MESSAGE), 404)
-  }
-
-  const fixedCostUsage = await db.select().from(fixedCosts).where(eq(fixedCosts.accountId, accountId)).all()
-  if (fixedCostUsage.length > 0) {
-    return c.json(errorResponse('VALIDATION_ERROR', IN_USE_MESSAGE), 400)
-  }
-  const undeletableCards = await db
-    .select()
-    .from(cards)
-    .where(eq(cards.accountId, accountId))
-    .all()
-  for (const card of undeletableCards) {
-    if (card.balance !== 0) {
-      return c.json(errorResponse('VALIDATION_ERROR', IN_USE_MESSAGE), 400)
-    }
-    // カードを引き落とし元に指定する固定費が紐づいている場合も削除不可
-    // (既存Java実装のfixedCostMapper.countByCardAccountIdと同じ)。
-    const cardFixedCostUsage = await db.select().from(fixedCosts).where(eq(fixedCosts.cardId, card.id)).all()
-    if (cardFixedCostUsage.length > 0) {
-      return c.json(errorResponse('VALIDATION_ERROR', IN_USE_MESSAGE), 400)
-    }
-  }
-
-  // 事前チェック後の追加・残高変更も、削除と同じbatch内で再確認する。
+  // 事前チェックと削除バッチで同じ条件を使い、途中の追加・残高変更を再確認する。
   const noDeletionBlockers = `
     NOT EXISTS (SELECT 1 FROM fixed_costs WHERE account_id = accounts.id
       OR card_id IN (SELECT id FROM cards WHERE account_id = accounts.id))
     AND NOT EXISTS (SELECT 1 FROM cards WHERE account_id = accounts.id AND balance <> 0)
   `
+  const account = await c.env.DB
+    .prepare(`SELECT (${noDeletionBlockers}) AS can_delete FROM accounts
+      WHERE id = ? AND household_id = ? AND owner_user_id = ? AND deleted_at IS NULL`)
+    .bind(accountId, householdId, userId)
+    .first<{ can_delete: number }>()
+  if (!account) {
+    return c.json(errorResponse('RESOURCE_NOT_FOUND', NOT_FOUND_MESSAGE), 404)
+  }
+  if (!account.can_delete) {
+    return c.json(errorResponse('VALIDATION_ERROR', IN_USE_MESSAGE), 400)
+  }
+
   // 過去の記録と口座名を保持する。判定も削除と同じbatchで行い、事前照合後の取引を失わない。
   const hasHistory = `(
     EXISTS (SELECT 1 FROM incomes WHERE account_id = accounts.id)
