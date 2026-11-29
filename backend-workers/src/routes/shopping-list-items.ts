@@ -1,4 +1,4 @@
-import { and, asc, eq } from 'drizzle-orm'
+import { and, asc, eq, sql } from 'drizzle-orm'
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1'
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
@@ -218,40 +218,54 @@ shoppingListItemsRoute.post('/update', async (c) => {
 
   const maxTenths = toTenths(MAX_VALUE)
 
-  // Phase 1: 全行の存在確認・範囲チェックを先に済ませる。まだ一切書き込みは行わない。
-  // これにより、複数行のうち後ろの行が存在しない/範囲外だった場合に、既に処理済みの
-  // 前方の行だけ反映されてしまう(購入処理が半端に成功する)ことを防ぐ
-  // (既存Java実装の@Transactional相当の「全体が成功するか、何も変更しないか」を近似する)。
+  // 旧APIは品目数に上限がないため、ID配列を1つのSQLパラメーターで渡す。
+  const requestedIds = JSON.stringify(parsed.data.items.map(({ id }) => id))
+  const rows = await db
+    .select({
+      entryId: shoppingListItems.id,
+      itemId: inventoryItems.id,
+      purchaseRevision: shoppingListItems.purchaseRevision,
+      plannedQuantityExplicit: shoppingListItems.plannedQuantityExplicit,
+      quantityTenths: inventoryItems.quantityTenths,
+    })
+    .from(shoppingListItems)
+    .innerJoin(inventoryItems, and(
+      eq(inventoryItems.id, shoppingListItems.inventoryItemId),
+      eq(inventoryItems.householdId, shoppingListItems.householdId),
+    ))
+    .where(and(
+      eq(shoppingListItems.householdId, householdId),
+      sql`${shoppingListItems.id} IN (SELECT value FROM json_each(${requestedIds}))`,
+    ))
+    .all()
+  const rowsById = new Map(rows.map((row) => [row.entryId, row]))
+
+  // Phase 1: 元の要求順で事前検証し、エラーの優先順を維持する。
   const lines: {
-    entry: typeof shoppingListItems.$inferSelect
-    item: typeof inventoryItems.$inferSelect
+    entryId: number
+    itemId: number
+    purchaseRevision: number
     deltaTenths: number
   }[] = []
   for (const line of parsed.data.items) {
-    const entry = await findOwnedEntry(db, householdId, line.id)
-    if (!entry) {
-      return c.json(errorResponse('RESOURCE_NOT_FOUND', NOT_FOUND_MESSAGE), 404)
-    }
-    const item = await db.select().from(inventoryItems).where(eq(inventoryItems.id, entry.inventoryItemId)).get()
-    if (!item) {
+    const row = rowsById.get(line.id)
+    if (!row) {
       return c.json(errorResponse('RESOURCE_NOT_FOUND', NOT_FOUND_MESSAGE), 404)
     }
 
-    if (entry.plannedQuantityExplicit) return c.json(errorResponse('RESOURCE_CONFLICT', '買い物リストまたは在庫が変更されました。再取得してください'), 409)
+    if (row.plannedQuantityExplicit) return c.json(errorResponse('RESOURCE_CONFLICT', '買い物リストまたは在庫が変更されました。再取得してください'), 409)
     const deltaTenths = toTenths(line.purchasedQuantity)
-    const provisionalNewQuantityTenths = item.quantityTenths + deltaTenths
+    const provisionalNewQuantityTenths = row.quantityTenths + deltaTenths
     if (provisionalNewQuantityTenths < 0 || provisionalNewQuantityTenths > maxTenths) {
       return c.json(errorResponse('VALIDATION_ERROR', QUANTITY_OUT_OF_RANGE_MESSAGE), 400)
     }
-    lines.push({ entry, item, deltaTenths })
+    lines.push({ entryId: row.entryId, itemId: row.itemId, purchaseRevision: row.purchaseRevision, deltaTenths })
   }
 
   // Phase 2: 更新前の適格行を固定し、全行が適格な場合だけ1文で在庫を更新する。
   // 個別UPDATEの0件はSQL例外にならないため、batchに並べるだけでは部分確定を防げない。
   // 購入専用revisionを確認し、Cronの数量変更を許容しつつ並行購入の二重加算を防ぐ。
-  const payload = JSON.stringify(lines.map(({ entry, item, deltaTenths }) => ({
-    entryId: entry.id, itemId: item.id, purchaseRevision: entry.purchaseRevision, deltaTenths,
-  })))
+  const payload = JSON.stringify(lines)
   const count = lines.length
   const entryIds = 'SELECT json_extract(value, \'$.entryId\') FROM json_each(?)'
   const results = await c.env.DB.batch([
@@ -286,8 +300,8 @@ shoppingListItemsRoute.post('/update', async (c) => {
   const updatedById = new Map((results[0].results as { id: number; quantity_tenths: number }[])
     .map((row) => [row.id, row.quantity_tenths]))
   const removedIds = new Set((results[2].results as { id: number }[]).map((row) => row.id))
-  const updatedInventoryItems = lines.map(({ item }) => ({ id: item.id, quantity: fromTenths(updatedById.get(item.id)!) }))
-  const removedShoppingListItemIds = lines.filter(({ entry }) => removedIds.has(entry.id)).map(({ entry }) => entry.id)
+  const updatedInventoryItems = lines.map(({ itemId }) => ({ id: itemId, quantity: fromTenths(updatedById.get(itemId)!) }))
+  const removedShoppingListItemIds = lines.map(({ entryId }) => entryId).filter((entryId) => removedIds.has(entryId))
 
   return c.json({ updatedInventoryItems, removedShoppingListItemIds })
 })
