@@ -259,6 +259,41 @@ eventsRoute.delete('/:id', async (c) => {
   return c.body(null, 204)
 })
 
+function eventSummaryRange(period: 'year' | 'month') {
+  const today = getJstToday()
+  if (period === 'month') {
+    const { monthStart, nextMonthStart } = currentMonthRange(today)
+    return { rangeStart: monthStart, rangeEnd: nextMonthStart }
+  }
+  const year = today.getUTCFullYear()
+  return { rangeStart: `${year}-01-01`, rangeEnd: `${year + 1}-01-01` }
+}
+
+eventsRoute.get('/summaries', async (c) => {
+  const period = c.req.query('period')
+  if (period !== 'year' && period !== 'month') {
+    return c.json(errorResponse('VALIDATION_ERROR', INVALID_PERIOD_MESSAGE), 400)
+  }
+  const userId = c.get('userId')
+  const householdId = await resolveHouseholdId(drizzle(c.env.DB), userId)
+  if (householdId === null) {
+    return c.json(errorResponse('RESOURCE_NOT_FOUND', HOUSEHOLD_NOT_FOUND_MESSAGE), 404)
+  }
+  const { rangeStart, rangeEnd } = eventSummaryRange(period)
+  // Keep expense conditions in the join so visible events without matching expenses still return zero.
+  const { results } = await c.env.DB.prepare(`
+    SELECT e.id AS eventId, COALESCE(SUM(x.amount), 0) AS total
+    FROM events e
+    LEFT JOIN expenses x ON x.event_id = e.id AND x.household_id = e.household_id
+      AND x.payer_user_id = ? AND x.expense_date >= ? AND x.expense_date < ?
+    WHERE e.household_id = ? AND e.show_on_dashboard = 1
+      AND (e.owner_user_id IS NULL OR e.owner_user_id = ?)
+    GROUP BY e.id
+    ORDER BY e.id
+  `).bind(userId, rangeStart, rangeEnd, householdId, userId).all<{ eventId: number; total: number }>()
+  return c.json(results)
+})
+
 eventsRoute.get('/:id/summary', async (c) => {
   const eventId = Number(c.req.param('id'))
   const period = c.req.query('period')
@@ -295,24 +330,13 @@ eventsRoute.get('/:id/summary', async (c) => {
 
   // イベント別集計は公開範囲に関わらず「本人が支払った支出」のみを対象とする
   // (F06ドキュメント7-2章。支出データ自体が本人のみ閲覧可能なため)。
-  const jstToday = getJstToday()
-  let rangeStart: string
-  let rangeEnd: string
-  if (period === 'month') {
-    const { monthStart, nextMonthStart } = currentMonthRange(jstToday)
-    rangeStart = monthStart
-    rangeEnd = nextMonthStart
-  } else {
-    const year = jstToday.getUTCFullYear()
-    rangeStart = `${year}-01-01`
-    rangeEnd = `${year + 1}-01-01`
-  }
+  const { rangeStart, rangeEnd } = eventSummaryRange(period)
 
   const totalRow = await c.env.DB.prepare(
     `SELECT COALESCE(SUM(amount), 0) AS total FROM expenses
-     WHERE event_id = ? AND payer_user_id = ? AND expense_date >= ? AND expense_date < ?`,
+     WHERE event_id = ? AND household_id = ? AND payer_user_id = ? AND expense_date >= ? AND expense_date < ?`,
   )
-    .bind(eventId, userId, rangeStart, rangeEnd)
+    .bind(eventId, householdId, userId, rangeStart, rangeEnd)
     .first<{ total: number }>()
 
   return c.json({ total: totalRow?.total ?? 0 })

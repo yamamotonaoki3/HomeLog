@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:test'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { getJstToday } from '../../lib/date'
 import { signAccessToken } from '../../lib/jwt'
 import app from '../../index'
@@ -356,6 +356,98 @@ describe('GET /api/events/:id/summary', () => {
     const res = await app.request(`/api/events/${event.id}/summary?period=year`, { headers }, env)
 
     expect(res.status).toBe(404)
+  })
+})
+
+describe('F06 #609: GET /api/events/summaries', () => {
+  async function createEvent(headers: Record<string, string>, name: string, options = {}) {
+    const response = await app.request('/api/events', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: '[E2E_TEST] ' + name, eventDate: '2026-01-01', personal: false, ...options }),
+    }, env)
+    expect(response.status).toBe(201)
+    return (await response.json<{ id: number }>()).id
+  }
+
+  it('uses one grouped query for one or multiple visible events', async () => {
+    const { headers } = await createUserWithHousehold('testuser_609_count@example.com')
+    const first = await createEvent(headers, 'first')
+    const prepare = vi.spyOn(env.DB, 'prepare')
+    try {
+      const request = () => app.request('/api/events/summaries?period=month', { headers }, env)
+      const summaryReads = () => prepare.mock.calls.filter(([sql]) => /\b(?:events|expenses)\b/i.test(sql))
+      const one = await request()
+      expect(one.status).toBe(200)
+      expect(await one.json()).toEqual([{ eventId: first, total: 0 }])
+      expect(summaryReads()).toHaveLength(1)
+      const rest: number[] = []
+      for (let index = 0; index < 8; index++) rest.push(await createEvent(headers, 'item ' + index))
+      prepare.mockClear()
+      const many = await request()
+      expect(many.status).toBe(200)
+      expect(await many.json()).toEqual([first, ...rest].map(eventId => ({ eventId, total: 0 })))
+      expect(summaryReads()).toHaveLength(1)
+    } finally {
+      prepare.mockRestore()
+    }
+  })
+
+  it('matches the individual totals and filters event visibility, payer, and JST period boundaries', async () => {
+    const owner = await createUserWithHousehold('testuser_609_owner@example.com')
+    const member = await createUserWithoutHousehold('testuser_609_member@example.com')
+    const unrelated = await createUserWithHousehold('testuser_609_other@example.com')
+    await joinHousehold(member.userId, member.headers, owner.headers)
+    const shared = await createEvent(owner.headers, 'shared')
+    const mine = await createEvent(owner.headers, 'mine', { personal: true })
+    const noSpending = await createEvent(member.headers, 'shared zero')
+    await createEvent(member.headers, 'other private', { personal: true })
+    await createEvent(owner.headers, 'hidden', { showOnDashboard: false })
+    await createEvent(unrelated.headers, 'unrelated')
+
+    const today = getJstToday()
+    const year = today.getUTCFullYear()
+    const month = today.getUTCMonth()
+    const dateAt = (y: number, m: number) => new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 10)
+    const categoryRes = await app.request('/api/kakeibo-categories', { headers: owner.headers }, env)
+    const [{ id: categoryId }] = await categoryRes.json<{ id: number }[]>()
+    const expense = async (headers: Record<string, string>, eventId: number, expenseDate: string, amount: number) => {
+      const response = await app.request('/api/expenses', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ eventId, categoryId, expenseDate, amount, purpose: '[E2E_TEST] purchase' }),
+      }, env)
+      expect(response.status).toBe(201)
+    }
+    await expense(owner.headers, shared, dateAt(year, month), 500)
+    await expense(owner.headers, shared, dateAt(year, month === 0 ? 11 : 0), 300)
+    await expense(owner.headers, shared, dateAt(year - 1, 11), 100)
+    await expense(owner.headers, shared, dateAt(year + 1, 0), 200)
+    await expense(member.headers, shared, dateAt(year, month), 900)
+    // A historical row can have independent foreign keys for its household and event.
+    // Neither aggregate may count a purchase from the payer's other household.
+    await env.DB.prepare(`INSERT INTO expenses
+      (household_id, payer_user_id, category_id, event_id, expense_date, amount, purpose)
+      SELECT household_id, ?, ?, ?, ?, 99, '[E2E_TEST] historical cross-household link'
+      FROM household_members WHERE user_id = ?`)
+      .bind(owner.userId, categoryId, shared, dateAt(year, month), unrelated.userId).run()
+
+    for (const [period, total] of [['month', 500], ['year', 800]] as const) {
+      const response = await app.request('/api/events/summaries?period=' + period, { headers: owner.headers }, env)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual([{ eventId: shared, total }, { eventId: mine, total: 0 }, { eventId: noSpending, total: 0 }])
+      const individual = await app.request('/api/events/' + shared + '/summary?period=' + period, { headers: owner.headers }, env)
+      expect(await individual.json()).toEqual({ total })
+    }
+  })
+
+  it('returns an empty array and keeps the validation and authentication statuses', async () => {
+    const { headers } = await createUserWithHousehold('testuser_609_empty@example.com')
+    const empty = await app.request('/api/events/summaries?period=month', { headers }, env)
+    expect(empty.status).toBe(200)
+    expect(await empty.json()).toEqual([])
+    expect((await app.request('/api/events/summaries?period=today', { headers }, env)).status).toBe(400)
+    expect((await app.request('/api/events/summaries?period=year', {}, env)).status).toBe(401)
   })
 })
 
