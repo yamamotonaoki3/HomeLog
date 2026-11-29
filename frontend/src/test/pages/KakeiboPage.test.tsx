@@ -33,8 +33,7 @@ interface MockState {
   members?: { userId: number; displayName: string }[]
   splits?: import('../../api/warikanTypes').ExpenseSplit[]
   dashboardSummary?: { shoppingListCount: number; lowStockCount: number; householdExpenseTotal: number }
-  // イベントID => {year: 今年の集計, month: 今月の集計}。エントリが無いイベントは
-  // (show_on_dashboard=falseと同じ)404を返す=集計対象外として扱われる。
+  // イベントIDごとの集計。エントリがないイベントは一括集計の対象外。
   eventSummaries?: Record<number, { year: number; month: number }>
 }
 
@@ -107,7 +106,18 @@ function setupApi(initial: Partial<MockState> = {}) {
     }),
     http.get('/api/accounts', () => { calls.push({ method: 'GET', url: '/api/accounts' }); return HttpResponse.json(state.accounts) }),
     http.get('/api/fixed-costs', () => HttpResponse.json(state.fixedCosts)),
-    http.get('/api/events', () => HttpResponse.json(state.events)),
+    http.get('/api/events', () => {
+      calls.push({ method: 'GET', url: '/api/events' })
+      return HttpResponse.json(state.events)
+    }),
+    http.get('/api/events/summaries', ({ request }) => {
+      const { pathname, search, searchParams } = new URL(request.url)
+      const period = searchParams.get('period') === 'month' ? 'month' : 'year'
+      calls.push({ method: 'GET', url: pathname + search })
+      return HttpResponse.json(Object.entries(initial.eventSummaries ?? {}).map(([id, amounts]) => ({
+        eventId: Number(id), total: amounts[period],
+      })))
+    }),
     http.get('/api/households/me', () => HttpResponse.json({ members: initial.members ?? [] })),
     http.get('/api/expense-splits', () => { calls.push({ method: 'GET', url: '/api/expense-splits' }); return HttpResponse.json(initial.splits ?? []) }),
     http.get('/api/dashboard/summary', () =>
@@ -1096,37 +1106,123 @@ describe('KakeiboPage イベント別支出サマリー', () => {
   }
   const hiddenEvent: Event = { ...dashboardEvent, id: 2, name: '非表示イベント', showOnDashboard: false }
 
-  it('showOnDashboard=trueのイベントのみ表示され、デフォルトは今年の集計を取得する', async () => {
+  const zeroEvent: Event = { ...dashboardEvent, id: 3, name: '誕生日' }
+  const omittedEvent: Event = { ...dashboardEvent, id: 4, name: '集計対象外イベント' }
+  const summaryRequests = (calls: { method: string; url: string }[]) => calls
+    .filter(({ method, url }) => method === 'GET' && /^\/api\/events\/(?:summaries|\d+\/summary)\?/.test(url))
+    .map(({ url }) => url)
+
+  it('複数イベントでも1回の一括通信で本人の金額と0円を表示し、対象外は除く', async () => {
     const { calls } = setupApi({
-      events: [dashboardEvent, hiddenEvent],
-      eventSummaries: { 1: { year: 15000, month: 3000 } },
+      events: [dashboardEvent, hiddenEvent, zeroEvent, omittedEvent],
+      eventSummaries: { 1: { year: 15000, month: 3000 }, 2: { year: 500, month: 500 }, 3: { year: 0, month: 0 } },
     })
     renderKakeiboPage()
 
-    await waitFor(() => expect(screen.getByText('旅行：15000円')).toBeInTheDocument())
-    expect(screen.queryByText('非表示イベント')).not.toBeInTheDocument()
-    expect(calls.some((c) => c.url === '/api/events/1/summary?period=year')).toBe(true)
+    const summary = within(await screen.findByTestId('event-summary'))
+    expect(await summary.findByText('旅行：15000円')).toBeVisible()
+    expect(summaryRequests(calls)).toEqual(['/api/events/summaries?period=year'])
+    expect(summary.getByText('誕生日：0円')).toBeVisible()
+    expect(summary.getAllByRole('listitem')).toHaveLength(2)
   })
 
-  it('期間セレクトを今月に切り替えると今月の集計に更新される', async () => {
-    setupApi({
-      events: [dashboardEvent],
-      eventSummaries: { 1: { year: 15000, month: 3000 } },
+  it('今月に切り替えると一括通信が1回だけ増え、表示は今月の金額に変わる', async () => {
+    const { calls } = setupApi({
+      events: [dashboardEvent, zeroEvent],
+      eventSummaries: { 1: { year: 15000, month: 3000 }, 3: { year: 0, month: 0 } },
     })
     renderKakeiboPage()
-    await waitFor(() => expect(screen.getByText('旅行：15000円')).toBeInTheDocument())
+    expect(await screen.findByText('旅行：15000円')).toBeVisible()
+
+    await userEvent.setup().selectOptions(screen.getByLabelText('イベント支出（対象期間）'), 'month')
+
+    expect(await screen.findByText('旅行：3000円')).toBeVisible()
+    expect(summaryRequests(calls)).toEqual(['/api/events/summaries?period=year', '/api/events/summaries?period=month'])
+  })
+
+  it('表示対象がなければ期間を切り替えても集計通信をしない', async () => {
+    const { calls } = setupApi({ events: [hiddenEvent] })
+    renderKakeiboPage()
+    await waitFor(() => expect(calls).toContainEqual({ method: 'GET', url: '/api/events' }))
+
+    await userEvent.setup().selectOptions(screen.getByLabelText('イベント支出（対象期間）'), 'month')
+
+    expect(screen.getByText('ダッシュボード表示対象のイベントはありません')).toBeVisible()
+    expect(summaryRequests(calls)).toEqual([])
+  })
+
+  it('今月を表示した後に今年の応答が届いても今月の値を維持する', async () => {
+    setupApi({ events: [dashboardEvent] })
+    let notifyYearStarted!: () => void
+    let releaseYear!: () => void
+    const yearStarted = new Promise<void>((resolve) => { notifyYearStarted = resolve })
+    const pendingYear = new Promise<void>((resolve) => { releaseYear = resolve })
+    const get = vi.spyOn(apiClient, 'get')
+    server.use(http.get('/api/events/summaries', async ({ request }) => {
+      if (new URL(request.url).searchParams.get('period') === 'year') {
+        notifyYearStarted()
+        await pendingYear
+        return HttpResponse.json([{ eventId: dashboardEvent.id, total: 15000 }])
+      }
+      return HttpResponse.json([{ eventId: dashboardEvent.id, total: 3000 }])
+    }))
+    try {
+      renderKakeiboPage()
+      await yearStarted
+      const yearRequest = get.mock.calls.findIndex(([url]) => url === '/events/summaries')
+      expect(yearRequest).toBeGreaterThanOrEqual(0)
+
+      await userEvent.setup().selectOptions(screen.getByLabelText('イベント支出（対象期間）'), 'month')
+      expect(await screen.findByText('旅行：3000円')).toBeVisible()
+
+      await act(async () => {
+        releaseYear()
+        await get.mock.results[yearRequest].value
+      })
+      expect(screen.getByText('旅行：3000円')).toBeVisible()
+      expect(screen.queryByText('旅行：15000円')).not.toBeInTheDocument()
+    } finally {
+      releaseYear()
+      get.mockRestore()
+    }
+  })
+
+  it('一括集計に失敗すると取得失敗と表示し、0円と区別する', async () => {
+    setupApi({ events: [dashboardEvent, zeroEvent] })
+    server.use(http.get('/api/events/summaries', () => HttpResponse.json({}, { status: 500 })))
+    renderKakeiboPage()
+
+    expect(await screen.findByText('旅行：取得失敗')).toBeVisible()
+    expect(screen.getByText('誕生日：取得失敗')).toBeVisible()
+    expect(screen.queryByText('旅行：0円')).not.toBeInTheDocument()
+    expect(screen.getByText(/イベントの集計取得に失敗しました/)).toBeVisible()
+  })
+
+  it('イベントに紐づく支出の保存後に現在の期間だけを再集計する', async () => {
+    const { state } = setupApi({ events: [dashboardEvent] })
+    const periods: string[] = []
+    server.use(http.get('/api/events/summaries', ({ request }) => {
+      periods.push(new URL(request.url).searchParams.get('period') ?? '')
+      const total = state.expenses
+        .filter((expense) => expense.eventId === dashboardEvent.id)
+        .reduce((sum, expense) => sum + expense.amount, 0)
+      return HttpResponse.json([{ eventId: dashboardEvent.id, total }])
+    }))
+    renderKakeiboPage()
+    expect(await screen.findByText('旅行：0円')).toBeVisible()
     const user = userEvent.setup()
+    await user.selectOptions(screen.getByLabelText('イベント支出（対象期間）'), 'month')
+    await waitFor(() => expect(periods).toEqual(['year', 'month']))
 
-    await user.selectOptions(screen.getByLabelText('イベント支出（対象期間）'), '今月')
+    await user.click(screen.getByRole('button', { name: '収支を登録' }))
+    const modal = screen.getByTestId('transaction-modal')
+    await user.type(within(modal).getByLabelText('金額'), '500')
+    await openOtherSettings(user, modal)
+    await user.selectOptions(within(modal).getByRole('combobox', { name: 'イベント（任意）' }), '旅行')
+    await user.click(within(modal).getByRole('button', { name: '登録' }))
 
-    await waitFor(() => expect(screen.getByText('旅行：3000円')).toBeInTheDocument())
-  })
-
-  it('対象イベントが無いときは案内文を表示する', async () => {
-    setupApi({ events: [] })
-    renderKakeiboPage()
-
-    await waitFor(() => expect(screen.getByText('ダッシュボード表示対象のイベントはありません')).toBeInTheDocument())
+    expect(await screen.findByText('旅行：500円')).toBeVisible()
+    expect(periods).toEqual(['year', 'month', 'month'])
   })
 })
 

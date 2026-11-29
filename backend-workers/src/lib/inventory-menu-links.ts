@@ -34,7 +34,13 @@ export async function createLinkedInventory(db:D1Database,actorId:number,househo
  }
  if(!await db.prepare('SELECT id FROM zaiko_categories WHERE id=? AND household_id=?').bind(input.categoryId,householdId).first())return invalid()
  if(input.storeId!==null&&!await db.prepare('SELECT id FROM stores WHERE id=? AND household_id=?').bind(input.storeId,householdId).first())return invalid()
- for(const line of input.menuLinkage.menus)if(line.recipeId!==undefined&&!await db.prepare('SELECT id FROM recipes WHERE id=? AND household_id=?').bind(line.recipeId,householdId).first())return invalid()
+ const recipeIds = input.menuLinkage.menus.flatMap(({ recipeId }) => recipeId === undefined ? [] : [recipeId])
+ if (recipeIds.length > 0) {
+  const recipes = await db.prepare('SELECT id FROM recipes WHERE household_id = ? AND id IN (SELECT value FROM json_each(?))')
+   .bind(householdId, JSON.stringify(recipeIds))
+   .all<{ id: number }>()
+  if (recipes.results.length !== recipeIds.length) return invalid()
+ }
  const week=currentWeekStart(getJstToday())
  const stock='(SELECT id FROM inventory_items WHERE household_id='+householdId+' AND normalized_name=?)'
  try{return await executeMenuOperation(db,scope,id,json,()=>{

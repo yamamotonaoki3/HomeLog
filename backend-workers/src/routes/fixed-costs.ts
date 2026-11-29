@@ -2,11 +2,12 @@ import { and, eq, inArray, isNull, or } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/d1'
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
-import { accounts, cards, fixedCostSplits, fixedCosts, householdMembers, externalPersons } from '../db/schema'
+import { accounts, cards, fixedCostSplits, fixedCosts, externalPersons } from '../db/schema'
 import { formatJstToday } from '../lib/date'
 import { errorResponse } from '../lib/errors'
 import { resolveHouseholdId } from '../lib/household-context'
 import { resolveSplits, type SplitInputRow } from '../lib/split-calc'
+import { resolveNewExternalSplitTargets, validateExistingSplitTargets, type PreparedSplit } from '../lib/split-targets'
 import { requireAuth } from '../middleware/auth'
 import type { AppEnv } from '../index'
 
@@ -91,16 +92,6 @@ async function validateAccountOrCard(
   return { ok: true }
 }
 
-interface PreparedSplit {
-  debtorUserId: number | null
-  debtorExternalId: number | null
-  // 事前に external_persons へINSERTしてIDに解決する(バッチ前)。
-  newExternalName: string | null
-  splitInputType: 'ratio' | 'amount'
-  splitRatio: number
-  amountDue: number
-}
-
 type FixedCostSplitInput = z.infer<typeof fixedCostSplitRowSchema>
 
 /**
@@ -164,30 +155,8 @@ async function prepareFixedCostSplits(
     })
   }
 
-  // 世帯メンバーであることの確認(debtorUserId)。
-  const memberIds = prepared.filter((row) => row.debtorUserId != null).map((row) => row.debtorUserId!)
-  for (const memberId of memberIds) {
-    const membership = await db
-      .select({ userId: householdMembers.userId })
-      .from(householdMembers)
-      .where(and(eq(householdMembers.householdId, householdId), eq(householdMembers.userId, memberId)))
-      .get()
-    if (!membership) {
-      return { ok: false, message: INVALID_SPLIT_TARGET_MESSAGE }
-    }
-  }
-
-  // 世帯外の相手(既存)が自世帯のものであることの確認。
-  const externalIds = prepared.filter((row) => row.debtorExternalId != null).map((row) => row.debtorExternalId!)
-  for (const externalId of externalIds) {
-    const person = await db
-      .select({ id: externalPersons.id })
-      .from(externalPersons)
-      .where(and(eq(externalPersons.id, externalId), eq(externalPersons.householdId, householdId)))
-      .get()
-    if (!person) {
-      return { ok: false, message: INVALID_SPLIT_TARGET_MESSAGE }
-    }
+  if (!(await validateExistingSplitTargets(db, householdId, prepared))) {
+    return { ok: false, message: INVALID_SPLIT_TARGET_MESSAGE }
   }
 
   const calcRows: SplitInputRow[] = prepared.map((row) => ({ key: row.key, ratio: row.ratio, amountDue: row.amountDue }))
@@ -325,12 +294,7 @@ fixedCostsRoute.post('/', async (c) => {
     return c.json(errorResponse('VALIDATION_ERROR', preparedSplits.message), 400)
   }
 
-  for (const row of preparedSplits.rows) {
-    if (row.newExternalName !== null) {
-      const person = await db.insert(externalPersons).values({ householdId, name: row.newExternalName }).returning({ id: externalPersons.id }).get()
-      row.debtorExternalId = person.id
-    }
-  }
+  const resolvedSplitRows = await resolveNewExternalSplitTargets(c.env.DB, householdId, preparedSplits.rows)
 
   // 固定費本体と割り勘設定を1つのD1バッチ(トランザクション)で確定する。割り勘INSERTの fixed_cost_id は
   // 同一トランザクション内の (SELECT MAX(id) FROM fixed_costs) で解決する。
@@ -340,7 +304,7 @@ fixedCostsRoute.post('/', async (c) => {
          (household_id, owner_user_id, created_by_user_id, account_id, card_id, name, amount, payment_day, include_in_household_total, effective_from)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     ).bind(householdId, personal ? userId : null, userId, accountId ?? null, cardId ?? null, name, amount, paymentDay, includeInHouseholdTotal ? 1 : 0, formatJstToday()),
-    ...preparedSplits.rows.map((row) =>
+    ...resolvedSplitRows.map((row) =>
       c.env.DB
         .prepare(
           `INSERT INTO fixed_cost_splits (fixed_cost_id, debtor_user_id, debtor_external_id, split_input_type, split_ratio, amount_due)
@@ -390,12 +354,7 @@ fixedCostsRoute.patch('/:id', async (c) => {
     return c.json(errorResponse('VALIDATION_ERROR', preparedSplits.message), 400)
   }
 
-  for (const row of preparedSplits.rows) {
-    if (row.newExternalName !== null) {
-      const person = await db.insert(externalPersons).values({ householdId, name: row.newExternalName }).returning({ id: externalPersons.id }).get()
-      row.debtorExternalId = person.id
-    }
-  }
+  const resolvedSplitRows = await resolveNewExternalSplitTargets(c.env.DB, householdId, preparedSplits.rows)
 
   const ownerUserId = personal ? userId : null
   // 固定費の更新・既存割り勘設定の削除・新しい割り勘設定の追加を1つのD1バッチで確定する
@@ -409,7 +368,7 @@ fixedCostsRoute.patch('/:id', async (c) => {
       // 変更した日を設定の有効開始日にする。取りこぼしの回収は、これより後の支払日だけが対象(#396)。
       .bind(name, amount, paymentDay, ownerUserId, includeInHouseholdTotal ? 1 : 0, accountId ?? null, cardId ?? null, formatJstToday(), fixedCostId),
     c.env.DB.prepare('DELETE FROM fixed_cost_splits WHERE fixed_cost_id = ?').bind(fixedCostId),
-    ...preparedSplits.rows.map((row) =>
+    ...resolvedSplitRows.map((row) =>
       c.env.DB
         .prepare(
           `INSERT INTO fixed_cost_splits (fixed_cost_id, debtor_user_id, debtor_external_id, split_input_type, split_ratio, amount_due)
