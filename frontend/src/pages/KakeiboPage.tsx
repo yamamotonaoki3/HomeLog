@@ -63,6 +63,7 @@ export function KakeiboPage() {
   const [deleteBusy, setDeleteBusy] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const addButton = useRef<HTMLButtonElement>(null)
+  const typeFilterSelect = useRef<HTMLSelectElement>(null)
   const focusAddButton = useCallback(() => {
     const trigger = addButton.current
     if (trigger?.isConnected && !trigger.disabled) {
@@ -438,7 +439,13 @@ export function KakeiboPage() {
     const refreshed = await refreshTransactionData()
     setDeleting(null)
     setDeleteBusy(false)
-    closeDetail()
+    setSelected(null)
+    // 再取得後も削除した行が画面に残る場合がある。登録できないときは次の操作先へ戻す。
+    if (addButton.current?.disabled) {
+      typeFilterSelect.current?.focus({ preventScroll: true })
+    } else {
+      focusAddButton()
+    }
     showToast(refreshed ? `${deleting.kind === 'expense' ? '支出' : '収入'}を削除しました` : '削除は完了しましたが、一覧または口座・割り勘の更新に失敗しました。画面を再読み込みしてください')
   }
 
@@ -550,6 +557,7 @@ export function KakeiboPage() {
       </div>
       <TransactionListPanel
         addButtonRef={addButton}
+        typeFilterRef={typeFilterSelect}
         expenses={expenses}
         incomes={incomes}
         onSelectTransaction={(kind, id, trigger) => { detailTrigger.current = trigger; setSelected({ kind, id }) }}
