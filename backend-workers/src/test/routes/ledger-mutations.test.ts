@@ -178,6 +178,78 @@ describe('ledger mutations', () => {
     expect((await request(`expenses/${id}`, 'DELETE')).status).toBe(204)
     expect(await balance()).toBe(10000)
   })
+  it('stale expense PUT returns 409 without changing the committed edit or its splits', async () => {
+    const withSplit = (amount: number, name: string, ratio: number) => expense({
+      amount,
+      purpose: `[E2E_TEST] ${name}`,
+      splits: [{ debtorExternalName: `[E2E_TEST] ${name}`, ratio }],
+    })
+    const created = await request('expenses', 'POST', withSplit(1000, 'original', 50))
+    expect(created.status).toBe(201)
+    const { id } = await created.json<{ id: number }>()
+    const path = `expenses/${id}`
+    expect(await balance()).toBe(9000)
+
+    async function snapshot() {
+      const rows = async (table: string) =>
+        (await env.DB.prepare(`SELECT * FROM ${table} ORDER BY id`).all()).results
+      return {
+        accounts: await rows('accounts'),
+        expenses: await rows('expenses'),
+        splits: await rows('expense_splits'),
+        people: await rows('external_persons'),
+        comments: await rows('expense_split_comments'),
+        incomes: await rows('incomes'),
+      }
+    }
+
+    // 古いPUTだけを包み、読み取り済みの更新バッチを送る直前に別のPUTを確定させる。
+    let winnerStatus: number | undefined
+    let committed: Awaited<ReturnType<typeof snapshot>> | undefined
+    const changes: number[][] = []
+    const DB = new Proxy(env.DB, {
+      get(target, property) {
+        if (property === 'batch') {
+          return async (statements: D1PreparedStatement[]) => {
+            if (!committed) {
+              const winner = await request(path, 'PUT', withSplit(1500, 'winner', 40))
+              winnerStatus = winner.status
+              await target.prepare(`INSERT INTO expense_split_comments (expense_split_id, author_user_id, body)
+                SELECT id, ?, '[E2E_TEST]' FROM expense_splits WHERE expense_id = ?`).bind(userId, id).run()
+              committed = await snapshot()
+            }
+            const results = await target.batch(statements)
+            changes.push(results.map(result => result.meta.changes))
+            return results
+          }
+        }
+        const value = Reflect.get(target, property)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    const stale = await app.request(`/api/${path}`, {
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify(withSplit(2200, 'stale', 30)),
+    }, { ...env, DB })
+
+    expect(winnerStatus).toBe(200)
+    expect(committed).toMatchObject({
+      accounts: [{ id: accountId, balance: 8500 }],
+      expenses: [{ id, amount: 1500, purpose: '[E2E_TEST] winner', account_id: accountId }],
+      splits: [{ expense_id: id, amount_due: 600, status: 'unpaid' }],
+      people: [{ name: '[E2E_TEST] original' }, { name: '[E2E_TEST] winner' }],
+      comments: [{ author_user_id: userId, body: '[E2E_TEST]' }],
+      incomes: [],
+    })
+    expect(committed!.splits[0].debtor_external_id).toBe(committed!.people[1].id)
+    expect(committed!.comments[0].expense_split_id).toBe(committed!.splits[0].id)
+    expect(stale.status).toBe(409)
+    expect(await stale.json()).toMatchObject({ code: 'RESOURCE_CONFLICT' })
+    // 残高補正、内訳削除、外部相手追加、内訳追加、支出更新の1バッチ全てが変更なし。
+    expect(changes).toEqual([[0, 0, 0, 0, 0]])
+    expect(await snapshot()).toEqual(committed)
+  })
   it('split list returns debtor ids so that the payer can rebuild splits', async () => {
     const { id } = await (await request('expenses', 'POST', expense({ splits: [{ debtorExternalName: '[E2E_TEST] friend', ratio: 50 }] }))).json<{ id: number }>()
     const external = (await env.DB.prepare('SELECT debtor_external_id FROM expense_splits WHERE expense_id = ?').bind(id).first<{ debtor_external_id: number }>())!.debtor_external_id
