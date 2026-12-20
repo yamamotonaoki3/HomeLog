@@ -313,6 +313,84 @@ describe('支出・収入の編集・削除 #277', () => {
     for (const url of [kind === 'expense' ? '/api/expenses' : '/api/incomes', '/api/accounts', '/api/expense-splits']) expect(calls.slice(before)).toContainEqual({ method: 'GET', url })
   })
 
+  describe.each(['expense', 'income'] as const)('%sの削除後のフォーカス #639', (kind) => {
+    const list = kind === 'expense' ? '/expenses' : '/incomes'
+    const name = kind === 'expense' ? '支出：ランチの詳細' : '収入：1月分給与の詳細'
+
+    async function openDeleteConfirmation() {
+      renderKakeiboPage()
+      const user = userEvent.setup()
+      const row = await screen.findByRole('button', { name })
+      await user.click(row)
+      await user.click(await screen.findByRole('button', { name: /の(?:支出|収入)を削除$/ }))
+      const refocus = vi.fn()
+      row.addEventListener('focus', refocus)
+      server.use(http.delete(`/api${list}/1`, () => new HttpResponse(null, { status: 204 })))
+      return { user, row, refocus }
+    }
+
+    it('登録が無効で一覧の再取得にも失敗したら、種別絞り込みへ直接戻す', async () => {
+      setupApi({ expenses: [lunchExpense], incomes: [salaryIncome] })
+      server.use(
+        http.get('/api/kakeibo-categories', () => new HttpResponse(null, { status: 500 })),
+        http.get('/api/income-categories', () => new HttpResponse(null, { status: 500 })),
+      )
+      const { user, refocus } = await openDeleteConfirmation()
+      server.use(http.get(`/api${list}`, () => new HttpResponse(null, { status: 500 })))
+      await user.click(screen.getByRole('button', { name: '削除する' }))
+      expect(await screen.findByText(/削除は完了しましたが/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '収支を登録' })).toBeDisabled()
+      expect(screen.getByRole('combobox', { name: '種別絞り込み' })).toHaveFocus()
+      expect(refocus).not.toHaveBeenCalled()
+    })
+
+    it.each(['一覧が先', '一覧が最後', '一覧の再取得に失敗'])('「収支を登録」へ直接戻す（%s）', async (order) => {
+      setupApi({ expenses: [lunchExpense], incomes: [salaryIncome] })
+      const { user, row, refocus } = await openDeleteConfirmation()
+      server.use(http.get(`/api${list}`, () => order === '一覧の再取得に失敗'
+        ? new HttpResponse(null, { status: 500 })
+        : HttpResponse.json([])))
+
+      // 再取得の応答を保留し、行が消える前と後の両方で削除処理を完了させる。
+      let release!: () => void
+      const pending = new Promise<void>((resolve) => { release = resolve })
+      const others = new Set(['/expenses', '/incomes', '/accounts', '/expense-splits', '/dashboard/summary'])
+      others.delete(list)
+      const interceptor = apiClient.interceptors.response.use(async (response) => {
+        const { method, url } = response.config
+        if (method === 'get' && url) {
+          if (order === '一覧が先' && others.has(url)) await pending
+          if (order === '一覧が最後' && url === list) await pending
+          others.delete(url)
+        }
+        return response
+      })
+      try {
+        await user.click(screen.getByRole('button', { name: '削除する' }))
+        if (order === '一覧が先') {
+          await waitFor(() => expect(row).not.toBeInTheDocument())
+        } else if (order === '一覧が最後') {
+          await waitFor(() => expect(others.size).toBe(0))
+          expect(row).toBeInTheDocument()
+        }
+        await act(async () => { release() })
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+        if (order === '一覧の再取得に失敗') {
+          expect(screen.getByText(/削除は完了しましたが/)).toBeInTheDocument()
+        } else {
+          expect(row).not.toBeInTheDocument()
+        }
+        expect(refocus).not.toHaveBeenCalled()
+        expect(screen.getByRole('button', { name: '収支を登録' })).toHaveFocus()
+        await user.tab()
+        expect(screen.getByRole('combobox', { name: '種別絞り込み' })).toHaveFocus()
+      } finally {
+        release()
+        apiClient.interceptors.response.eject(interceptor)
+      }
+    })
+  })
+
   it.each([400, 409])('DELETEの%sメッセージを表示し、詳細と明細を保持する', async (status) => {
     setupApi({ expenses: [lunchExpense] })
     const message = status === 409 ? '精算で自動作成された明細は削除できません' : '入力内容を確認してください'

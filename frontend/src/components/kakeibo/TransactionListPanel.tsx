@@ -22,6 +22,7 @@ interface Props {
   onActiveCategoryFilterChange: (categoryId: string) => void
   onAddClick: () => void
   addButtonRef?: Ref<HTMLButtonElement>
+  typeFilterRef?: Ref<HTMLSelectElement>
   addDisabled: boolean
 }
 
@@ -42,6 +43,7 @@ export function TransactionListPanel({
   onActiveCategoryFilterChange,
   onAddClick,
   addButtonRef,
+  typeFilterRef,
   addDisabled,
 }: Props) {
   const [keyword, setKeyword] = useState('')
@@ -75,6 +77,7 @@ export function TransactionListPanel({
       <p className="ui-section-label transaction-period">履歴: {month ? month.slice(0, 4) + '年' + Number(month.slice(5, 7)) + '月' : '全期間'}</p>
       <div className="ui-card transaction-filters">
         <select
+          ref={typeFilterRef}
           aria-label="種別絞り込み"
           value={typeFilter}
           onChange={(e) => onTypeFilterChange(e.target.value as TypeFilter)}
